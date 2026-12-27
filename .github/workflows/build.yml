@@ -26,11 +26,16 @@ jobs:
           git -C "$RUNNER_TEMP/pico-sdk" submodule update --init --depth 1 lib/cyw43-driver
           echo "PICO_SDK_PATH=$RUNNER_TEMP/pico-sdk" >> "$GITHUB_ENV"
 
+      - name: Host tests
+        run: scripts/test.sh
+
       - name: Strict clean builds
         run: scripts/check-build.sh
 
-      - name: Release build
-        run: BUILD_DIR=build scripts/build.sh
+      - name: Release builds
+        run: |
+          BUILD_DIR=build scripts/build.sh -DCONTROL_SOURCE=DS4
+          BUILD_DIR=build-sbus scripts/build.sh -DCONTROL_SOURCE=SBUS
 
       - uses: actions/upload-artifact@v4
         with:
@@ -38,3 +43,10 @@ jobs:
           path: |
             build/src/picow_ds4.uf2
             build/src/picow_ds4.elf
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: picow_ds4-sbus
+          path: |
+            build-sbus/src/picow_ds4.uf2
+            build-sbus/src/picow_ds4.elf
