@@ -56,6 +56,7 @@ if (CONTROL_SOURCE STREQUAL "DS4")
 		pico_cyw43_arch_none
 		pico_btstack_classic
 		pico_btstack_cyw43
+		pico_flash
 		pico_multicore
 	)
 else()

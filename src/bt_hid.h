@@ -4,17 +4,21 @@
 #ifndef BT_HID_H
 #define BT_HID_H
 
+#include <stdbool.h>
 #include <stdint.h>
-
-// Values bt_main() pushes to the inter-core FIFO once initialisation
-// has finished (or failed). Wait for this before calling any other
-// bt_hid_* function.
-#define BT_HID_INIT_OK   0x42540001u
-#define BT_HID_INIT_FAIL 0x42540000u
 
 // Setup and run the bluetooth stack, will never return
 // i.e. start this on Core 1 with multicore_launch_core1()
+//
+// btstack stores pairing keys in flash, which needs the other core to be
+// paused: call flash_safe_execute_core_init() on Core 0 first, or the keys
+// are silently not saved. That takes over the inter-core FIFO, so don't use
+// the FIFO for anything else.
 void bt_main(void);
+
+// Wait for bt_main() to finish initialising. Returns false if it failed or
+// timed out; don't call any other bt_hid_* function in that case.
+bool bt_hid_wait_init(uint32_t timeout_ms);
 
 struct bt_hid_state {
 	uint16_t buttons;

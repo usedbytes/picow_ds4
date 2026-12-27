@@ -5,8 +5,9 @@
 
 #include <stdio.h>
 
-#include "pico/stdlib.h"
+#include "pico/flash.h"
 #include "pico/multicore.h"
+#include "pico/stdlib.h"
 
 #include "bt_hid.h"
 #include "control.h"
@@ -21,7 +22,7 @@
 #define STEERING_DEADZONE_PROMILLE 40
 
 // How long to wait for the Bluetooth core to come up
-#define BT_INIT_TIMEOUT_US (5 * 1000 * 1000)
+#define BT_INIT_TIMEOUT_MS 5000
 
 static struct bt_hid_state state;
 static bool armed;
@@ -40,16 +41,17 @@ static int16_t stick_deadzone(int16_t stick)
 
 bool control_init(void)
 {
-	multicore_launch_core1(bt_main);
-
-	uint32_t bt_status = 0;
-	if (!multicore_fifo_pop_timeout_us(BT_INIT_TIMEOUT_US, &bt_status) ||
-	    bt_status != BT_HID_INIT_OK) {
-		printf("Bluetooth init failed (status 0x%08lx)\n", (unsigned long)bt_status);
+	// Let core 1 pause this core while it writes pairing keys to flash.
+	// Must come before the launch: btstack already prepares its flash
+	// storage during initialisation.
+	if (!flash_safe_execute_core_init()) {
+		printf("Flash lockout init failed\n");
 		return false;
 	}
 
-	return true;
+	multicore_launch_core1(bt_main);
+
+	return bt_hid_wait_init(BT_INIT_TIMEOUT_MS);
 }
 
 void control_poll(struct control_state *dst)

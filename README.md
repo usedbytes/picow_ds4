@@ -17,7 +17,8 @@ Find your controller's address with e.g. `bluetoothctl devices` or
 On first boot, make sure the controller is in "pairing" mode (hold "Share" and
 the PS button, so the light is doing quick double-flashes).
 
-Once paired, it's enough to just press the PS/Home button to reconnect.
+Once paired, it's enough to just press the PS/Home button to reconnect. The
+pairing is stored in the last 8 KiB of flash, so it survives a power cycle.
 
 Instead of the DualShock 4, the outputs can be driven by an RC transmitter
 through a FrSky XM+ receiver, see [below](#frsky-xm-sbus-receiver).

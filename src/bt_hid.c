@@ -46,7 +46,7 @@
 #include "pico/stdlib.h"
 #include "pico/cyw43_arch.h"
 #include "pico/async_context.h"
-#include "pico/multicore.h"
+#include "hardware/sync.h"
 
 #include "btstack_run_loop.h"
 #include "btstack_config.h"
@@ -323,6 +323,46 @@ static void packet_handler (uint8_t packet_type, uint16_t channel, uint8_t *pack
 	}
 }
 
+// Written by bt_main(), read by the other core. Not sent through the
+// inter-core FIFO: flash_safe_execute() needs that to pause core 0.
+enum init_status {
+	INIT_PENDING = 0,
+	INIT_OK,
+	INIT_FAILED,
+};
+static volatile enum init_status init_status;
+
+static void set_init_status(enum init_status status)
+{
+	// Everything set up so far must be visible before the status is
+	__dmb();
+	init_status = status;
+}
+
+bool bt_hid_wait_init(uint32_t timeout_ms)
+{
+	absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+
+	while (init_status == INIT_PENDING) {
+		if (time_reached(deadline)) {
+			printf("Bluetooth init timed out\n");
+			return false;
+		}
+		sleep_ms(1);
+	}
+	__dmb();
+
+	return init_status == INIT_OK;
+}
+
+static void __attribute__((noreturn)) init_failed(void)
+{
+	set_init_status(INIT_FAILED);
+	for ( ;; ) {
+		__wfi();
+	}
+}
+
 #define BLINK_MS 250
 static btstack_timer_source_t blink_timer;
 static void blink_handler(btstack_timer_source_t *ts)
@@ -345,10 +385,7 @@ static void blink_handler(btstack_timer_source_t *ts)
 void bt_main(void) {
 	if (cyw43_arch_init()) {
 		printf("cyw43 init failed\n");
-		multicore_fifo_push_blocking(BT_HID_INIT_FAIL);
-		for ( ;; ) {
-			__wfi();
-		}
+		init_failed();
 	}
 
 	gap_set_security_level(LEVEL_2);
@@ -363,10 +400,18 @@ void bt_main(void) {
 	}
 	bt_hid_disconnected(remote_addr);
 
-	hci_power_control(HCI_POWER_ON);
+	// This is what powers up the radio and loads its firmware, so it's where
+	// a dead radio shows up: cyw43_arch_init() doesn't talk to it yet.
+	int err = hci_power_control(HCI_POWER_ON);
+	if (err) {
+		printf("Bluetooth power on failed: %d\n", err);
+		// Blinking the LED would keep retrying the radio
+		btstack_run_loop_remove_timer(&blink_timer);
+		init_failed();
+	}
 
 	// The async context and controller state are now valid for core 0
-	multicore_fifo_push_blocking(BT_HID_INIT_OK);
+	set_init_status(INIT_OK);
 
 	btstack_run_loop_execute();
 }
