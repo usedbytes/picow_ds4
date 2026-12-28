@@ -46,6 +46,7 @@
 #include "pico/stdlib.h"
 #include "pico/cyw43_arch.h"
 #include "pico/async_context.h"
+#include "hardware/sync.h"
 
 #include "btstack_run_loop.h"
 #include "btstack_config.h"
@@ -56,14 +57,19 @@
 
 #define MAX_ATTRIBUTE_VALUE_SIZE 512
 
-// SN30 Pro
-//static const char * remote_addr_string = "E4:17:D8:EE:73:0E";
-// Real DS4
-//static const char * remote_addr_string = "00:22:68:DB:D3:66";
-// Knockoff DS4
-//static const char * remote_addr_string = "A5:15:66:8E:91:3B";
-// Brian C Knockoff DS4
-static const char * remote_addr_string = "8C:41:F2:D0:32:43";
+// Controller address, set at configure time: cmake -DDS4_MAC=XX:XX:...
+// (find it with e.g. `hcitool scan` or `bluetoothctl devices`).
+// Previously used controllers:
+//   A4:AE:11:8C:7B:9C  DS4 (default)
+//   E4:17:D8:EE:73:0E  SN30 Pro
+//   00:22:68:DB:D3:66  Real DS4
+//   A5:15:66:8E:91:3B  Knockoff DS4
+//   8C:41:F2:D0:32:43  Brian C Knockoff DS4
+//   00:1B:FB:65:B7:69  Sony PLAYSTATION(R)3 Controller
+#ifndef DS4_MAC
+#error "DS4_MAC must be defined (see DS4_MAC in src/CMakeLists.txt)"
+#endif
+static const char * remote_addr_string = DS4_MAC;
 
 static bd_addr_t remote_addr;
 static bd_addr_t connected_addr;
@@ -131,8 +137,6 @@ struct __attribute__((packed)) input_report_17 {
 };
 
 static void hid_host_handle_interrupt_report(const uint8_t *packet, uint16_t packet_len){
-	static struct bt_hid_state last_state = { 0 };
-
 	// Only interested in report_id 0x11
 	if (packet_len < sizeof(struct input_report_17) + 1) {
 		return;
@@ -160,6 +164,8 @@ static void hid_host_handle_interrupt_report(const uint8_t *packet, uint16_t pac
 		.r2 = report->r2,
 
 		.hat = (report->buttons[0] & 0xf),
+
+		.timestamp_us = time_us_64(),
 	};
 
 	// TODO: Parse out battery, touchpad, sixaxis, timestamp, temperature(?!)
@@ -177,6 +183,8 @@ void bt_hid_get_latest(struct bt_hid_state *dst)
 
 static void bt_hid_disconnected(bd_addr_t addr)
 {
+	(void)addr;
+
 	hid_host_cid = 0;
 	hid_host_descriptor_available = false;
 
@@ -229,7 +237,7 @@ static void packet_handler (uint8_t packet_type, uint16_t channel, uint8_t *pack
 		gap_pin_code_response(event_addr, "0000");
 		break;
 	case HCI_EVENT_USER_CONFIRMATION_REQUEST:
-		printf("SSP User Confirmation Request: %d\n", little_endian_read_32(packet, 8));
+		printf("SSP User Confirmation Request: %" PRIu32 "\n", little_endian_read_32(packet, 8));
 		break;
 	case HCI_EVENT_HID_META:
 		hid_event = hci_event_hid_meta_get_subevent_code(packet);
@@ -315,10 +323,51 @@ static void packet_handler (uint8_t packet_type, uint16_t channel, uint8_t *pack
 	}
 }
 
+// Written by bt_main(), read by the other core. Not sent through the
+// inter-core FIFO: flash_safe_execute() needs that to pause core 0.
+enum init_status {
+	INIT_PENDING = 0,
+	INIT_OK,
+	INIT_FAILED,
+};
+static volatile enum init_status init_status;
+
+static void set_init_status(enum init_status status)
+{
+	// Everything set up so far must be visible before the status is
+	__dmb();
+	init_status = status;
+}
+
+bool bt_hid_wait_init(uint32_t timeout_ms)
+{
+	absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+
+	while (init_status == INIT_PENDING) {
+		if (time_reached(deadline)) {
+			printf("Bluetooth init timed out\n");
+			return false;
+		}
+		sleep_ms(1);
+	}
+	__dmb();
+
+	return init_status == INIT_OK;
+}
+
+static void __attribute__((noreturn)) init_failed(void)
+{
+	set_init_status(INIT_FAILED);
+	for ( ;; ) {
+		__wfi();
+	}
+}
+
 #define BLINK_MS 250
 static btstack_timer_source_t blink_timer;
 static void blink_handler(btstack_timer_source_t *ts)
 {
+	UNUSED(ts);
 	static bool on = 0;
 
 	if (hid_host_cid != 0) {
@@ -335,8 +384,8 @@ static void blink_handler(btstack_timer_source_t *ts)
 
 void bt_main(void) {
 	if (cyw43_arch_init()) {
-		printf("Wi-Fi init failed\n");
-		return;
+		printf("cyw43 init failed\n");
+		init_failed();
 	}
 
 	gap_set_security_level(LEVEL_2);
@@ -346,10 +395,23 @@ void bt_main(void) {
 	btstack_run_loop_add_timer(&blink_timer);
 
 	hid_host_setup();
-	sscanf_bd_addr(remote_addr_string, remote_addr);
+	if (!sscanf_bd_addr(remote_addr_string, remote_addr)) {
+		printf("Invalid controller address '%s'\n", remote_addr_string);
+	}
 	bt_hid_disconnected(remote_addr);
 
-	hci_power_control(HCI_POWER_ON);
+	// This is what powers up the radio and loads its firmware, so it's where
+	// a dead radio shows up: cyw43_arch_init() doesn't talk to it yet.
+	int err = hci_power_control(HCI_POWER_ON);
+	if (err) {
+		printf("Bluetooth power on failed: %d\n", err);
+		// Blinking the LED would keep retrying the radio
+		btstack_run_loop_remove_timer(&blink_timer);
+		init_failed();
+	}
+
+	// The async context and controller state are now valid for core 0
+	set_init_status(INIT_OK);
 
 	btstack_run_loop_execute();
 }

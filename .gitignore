@@ -1,0 +1,6 @@
+# CMake build trees
+build/
+build-*/
+
+# clangd index
+.cache/
